@@ -6,7 +6,7 @@ local MarketplaceService = game:GetService("MarketplaceService")
 
 local LocalPlayer = Players.LocalPlayer
 
-local BASE_URL = "https://raw.githubusercontent.com/JhonathanMulti/UniversalTools/refs/heads/main/"
+local BASE_URL = "https://raw.githubusercontent.com/JhonathanMulti/UniversalTools/main/"
 local ModuleCache = {}
 
 local function import(relativePath)
