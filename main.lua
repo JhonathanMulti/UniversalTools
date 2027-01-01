@@ -1,3 +1,33 @@
+--[[
+    =========================================================================
+    UNIVERSAL TOOLS — ÍNDICE DE NAVEGAÇÃO (use Ctrl+F com o código [XX])
+    =========================================================================
+    [01] SERVIÇOS, MODAL E SETTINGS
+    [02] VARIÁVEIS DE ESTADO GLOBAL
+    [03] MÓDULOS POR JOGO (GameModules)  <-- Adicione novos jogos aqui
+    [04] SAVE / LOAD AUTOMÁTICO (JSON)
+    [05] TEAM WHITELIST
+    [06] HITBOX EXPANDER
+    [07] ESP & PVP INDICATOR
+    [08] FOV CIRCLE & AIMASSIST
+    [09] INTERFACE (MODAL UI)
+         [09.1] Aba: Main
+         [09.2] Aba: Visuals
+         [09.3] Aba: Hitbox
+         [09.4] Aba: Jogo Atual (Dinâmica)
+         [09.5] Aba: Outros
+    [10] LOOPS E EVENTOS (RenderStepped / InputBegan)
+    [11] UNLOAD E BOTÕES DA TOPBAR (- = Pílula | X = Unload)
+    =========================================================================
+]]
+
+-- =========================================================================
+-- [01] SERVIÇOS, MODAL E SETTINGS
+-- =========================================================================
+
+local UniversalToolsVersion = "0.9.1"
+
+local EncodingService = game:GetService("EncodingService")
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
@@ -17,6 +47,7 @@ local CONFIG_FOLDER = "UniversalTools"
 local CONFIG_FILE = CONFIG_FOLDER .. "/config.json"
 
 local Settings = {
+    -- Visuals / AimAssist
     ESPEnabled = false,
     AimAssistEnabled = false,
     AimAssistMode = "Hold",
@@ -31,21 +62,25 @@ local Settings = {
     MaxRange = 500,
     SnapFactor = 0.6,
 
-    -- Hitbox (extraído do Temp.lua, sem modo individual/todos)
+    -- Hitbox
     HitboxEnabled = false,
     HitboxVisuals = false,
     HitboxPart = "HumanoidRootPart",
     HitboxSize = 12,
-    HitboxMaxHeadSize = 6, -- Limite seguro quando HitboxPart == "Head"
+    HitboxMaxHeadSize = 6,      -- Limite seguro quando HitboxPart == "Head"
     HitboxColorMode = "Custom", -- "Custom" (cor específica) ou "Team" (cor do time)
     HitboxColor = Color3.fromRGB(110, 225, 255),
 
-    -- Configurações específicas por jogo [tostring(id)] = { ... }
+    -- Configurações específicas por jogo: [tostring(id)] = { ... }
     GameConfigs = {},
 
-    -- [Team] = true para cada time permitido.
+    -- Whitelist de times: [Team] = true
     TeamWhitelist = {},
 }
+
+-- =========================================================================
+-- [02] VARIÁVEIS DE ESTADO GLOBAL
+-- =========================================================================
 
 local ESPDrawings = {}
 local PVPIndicatorCircles = {}
@@ -66,6 +101,7 @@ HitboxVisualFolder.Parent = Workspace
 local HitboxRecords = {} -- [Player] = { root, size, alpha, color, material, collide, box, visualSize, visualColor }
 local HitboxBlue = BrickColor.new("Really blue").Color
 
+-- Declarações antecipadas (funções usadas entre seções)
 local UnloadScript
 local UpdateAllHitboxes
 local UpdateAllPVPIndicators
@@ -82,7 +118,9 @@ local function SafeNotify(opts)
     end)
 end
 
--- ================= DETECÇÃO DE JOGO E MÓDULOS POR GAMEID =================
+-- =========================================================================
+-- [03] MÓDULOS POR JOGO (GameModules)
+-- =========================================================================
 
 local function GetCurrentGameKey()
     local placeId = 0
@@ -97,7 +135,7 @@ local function GetCurrentGameKey()
     return tostring(gameId), placeId, gameId
 end
 
-local CurrentGameKey, CurrentPlaceId, CurrentUniverseId = GetCurrentGameKey()
+local _CurrentGameKey, CurrentPlaceId, CurrentUniverseId = GetCurrentGameKey()
 
 local function FetchGameName(id)
     local numericId = tonumber(id)
@@ -140,6 +178,7 @@ local function EnsureGameConfig(gameKey)
     return Settings.GameConfigs[gameKey]
 end
 
+-- Helper usado pelo jogo 73283852203739
 local function HasPlayerPVPEnabled(player)
     if not player or player.Parent ~= Players then
         return false
@@ -161,19 +200,173 @@ local function HasPlayerPVPEnabled(player)
     return pvpEnabled == true or forcePvpEnabled == true
 end
 
-local GameModules = {
+local GameGuns = {
+    "Nenhuma",
+
+    "AK-47",
+    "FAMAS",
+    "G36C",
+    "HK416",
+    "M16",
+    "M4A1",
+    "MP40",
+    "MP5",
+    "P90",
+    "Remington 870",
+    "SKS",
+    "Saiga-12",
+
+    "BERETTA",
+    "DEAGLE",
+    "G19",
+    "Revolver",
+    "Sawed-Off"
+}
+
+local function AntiAfkFunction()
+    -- game:GetService("ReplicatedStorage").Remotes.Events.AFK.Estado:FireServer(false)
+    local remote = game:GetService("ReplicatedStorage")
+        :WaitForChild("Remotes")
+        :WaitForChild("Events")
+        :WaitForChild("AFK")
+        :WaitForChild("Estado")
+        
+    if remote:IsA("RemoteEvent") then
+        remote:FireServer(false)
+    end
+end
+
+local backpackConn: RBXScriptConnection? = nil
+local respawnConn: RBXScriptConnection? = nil
+
+local function CheckIfIsGun(Instance)
+    if not Instance:IsA("Tool") then
+        --print("Não tool")
+        return false
+    end 
+    local Gun: Tool = Instance
+    local Points = 0
+    local Attributes = { "Ammo", "FireMode", "FireRate", "Spread", "RecoilX", "RecoilY" }
+    for _, Name in pairs(Attributes) do
+        --print("Verificando ", Name)
+        if Gun:GetAttribute(Name) ~= nil then
+            Points += 1
+        end
+    end
+
+    if Points >= #Attributes-2 then
+        return true
+    else
+        return false
+    end
+end
+local function AttachToBackpack(gameCfg)
+    if backpackConn then
+        backpackConn:Disconnect()
+        backpackConn = nil
+    end
+
+    local backpack = LocalPlayer:WaitForChild("Backpack", 10)
+    if not backpack or IsUnloaded or not gameCfg.GunModifierEnabled then
+        return
+    end
+
+    backpackConn = backpack.ChildAdded:Connect(function(item)
+        if IsUnloaded or not gameCfg.GunModifierEnabled then
+            return
+        end
+        print(item)
+        if item.Name == gameCfg.SelectedGun then
+            print(CheckIfIsGun(item))
+            if CheckIfIsGun(item) then
+                item:SetAttribute("Ammo",       gameCfg.GunAmmoConfig)
+                item:SetAttribute("MaxAmmo",    gameCfg.GunAmmoConfig)
+                item:SetAttribute("FireMode",   gameCfg.GunFireModeConfig)
+                item:SetAttribute("FireRate",   gameCfg.GunFireRateConfig)
+                item:SetAttribute("Spread",     gameCfg.GunSpreadConfig)
+                item:SetAttribute("RecoilX",    gameCfg.GunRecoilXConfig)
+                item:SetAttribute("RecoilY",    gameCfg.GunRecoilYConfig)
+            end
+        end
+    end)
+end
+local function StopBackpackListener()
+    if backpackConn then
+        backpackConn:Disconnect()
+        backpackConn = nil
+    end
+    if respawnConn then
+        respawnConn:Disconnect()
+        respawnConn = nil
+    end
+end
+local function StartBackpackListener(gameCfg)
+    StopBackpackListener()
+
+    task.spawn(AttachToBackpack, gameCfg)
+
+    respawnConn = LocalPlayer.CharacterAdded:Connect(function()
+        if not IsUnloaded and gameCfg.WatchBackpack then
+            task.spawn(AttachToBackpack, gameCfg)
+        end
+    end)
+end
+
+local function UpdateGunNow(gameCfg)
+    local item = LocalPlayer:WaitForChild("Backpack", 10)
+    if not item then return end
+    if item:FindFirstChild(gameCfg.SelectedGun) then
+        if CheckIfIsGun(item) then
+            item:SetAttribute("Ammo",       gameCfg.GunAmmoConfig)
+            item:SetAttribute("MaxAmmo",    gameCfg.GunAmmoConfig)
+            item:SetAttribute("FireMode",   gameCfg.GunFireModeConfig)
+            item:SetAttribute("FireRate",   gameCfg.GunFireRateConfig)
+            item:SetAttribute("Spread",     gameCfg.GunSpreadConfig)
+            item:SetAttribute("RecoilX",    gameCfg.GunRecoilXConfig)
+            item:SetAttribute("RecoilY",    gameCfg.GunRecoilYConfig)
+        end
+    end
+end
+
+-- >>> ADICIONE NOVOS JOGOS DENTRO DESTA TABELA <<<
+local GameModules
+GameModules = {
     [73283852203739] = {
-        TabName = nil,
+        TabName = nil, -- nil = busca o nome real via MarketplaceService
         Defaults = {
+            AntiAFKEnabled = false,
             PVPIndicatorEnabled = false,
+            SelectedGun = "Nenhuma",
+            GunModifierEnabled = false,
+            GunAmmoConfig = 30,
+            GunFireModeConfig = "Auto",
+            GunFireRateConfig = 0.11,
+            GunSpreadConfig = 0,
+            GunRecoilXConfig = 0,
+            GunRecoilYConfig = 0
         },
         OnInit = function(gameCfg)
-            if gameCfg.PVPIndicatorEnabled == nil then
-                gameCfg.PVPIndicatorEnabled = false
+            local selfModule = GameModules[73283852203739]
+            for ConfigName, DefaultValue in ipairs(selfModule.Defaults) do
+                if gameCfg[ConfigName] == nil then
+                    gameCfg[ConfigName] = DefaultValue
+                end
+            end
+            if gameCfg.GunModifierEnabled == true then
+                StartBackpackListener(gameCfg)
+                UpdateGunNow(gameCfg)
             end
         end,
         BuildUI = function(tab, gameCfg)
-            tab:New("Title")({ Title = "PVP Check (Atributos do Player)" })
+            tab:New("Toggle")({
+                Title = "Anti AFK",
+                Description = "Impede que seu boneco apareça como ausente",
+                DefaultValue = gameCfg.AntiAFKEnabled == true,
+                Callback = function(enabled)
+                    gameCfg.AntiAFKEnabled = enabled == true
+                    ScheduleAutoSave()
+                end,
+            })
 
             tab:New("Toggle")({
                 Title = "PVP Indicator",
@@ -187,8 +380,129 @@ local GameModules = {
                     ScheduleAutoSave()
                 end,
             })
+
+            tab:New("Dropdown")({
+                Title = "Arma Selecionada",
+                Description = "A arma que sofrerá as alterações abaixo",
+                Default = gameCfg.SelectedGun or "Nenhuma",
+                Options = GameGuns,
+                Callback = function(option)
+                    gameCfg.SelectedGun = option or "Nenhuma"
+                    if gameCfg.GunModifierEnabled == true then
+                        UpdateGunNow(gameCfg)
+                    end
+                    ScheduleAutoSave()
+                end
+            })
+
+            tab:New("Toggle")({
+                Title = "Aplicar as alterações?",
+                DefaultValue = gameCfg.GunModifierEnabled == true,
+                Callback = function(enabled)
+                    gameCfg.GunModifierEnabled = enabled == true
+                    if gameCfg.GunModifierEnabled == true then
+                        StartBackpackListener(gameCfg)
+                    else
+                        StopBackpackListener()
+                    end
+                    ScheduleAutoSave()
+                end
+            })
+
+            tab:New("Slider")({
+                Title = "Munição",
+                Default = gameCfg.GunAmmoConfig or 30,
+                Minimum = 0,
+                Maximum = 2000,
+                DecimalCount = 10,
+                Callback = function(num)
+                    gameCfg.GunAmmoConfig = num or 30
+                    if gameCfg.GunModifierEnabled == true then
+                        UpdateGunNow(gameCfg)
+                    end
+                    ScheduleAutoSave()
+                end
+            })
+
+            tab:New("Dropdown")({
+                Title = "Modo de tiro",
+                Description = "Muda a forma que a arma atira",
+                Default = gameCfg.GunFireModeConfig or "Auto",
+                Options = {"Auto", "Semi", "Shotgun"},
+                Callback = function(option)
+                    gameCfg.GunFireModeConfig = option or "Auto"
+                    if gameCfg.GunModifierEnabled == true then
+                        UpdateGunNow(gameCfg)
+                    end
+                    ScheduleAutoSave()
+                end
+            })
+
+            tab:New("Slider")({
+                Title = "Fire Rate (100 = 1s / 1 = 0.01)",
+                Default = (gameCfg.GunFireRateConfig)*100 or 11,
+                Minimum = 0,
+                Maximum = 100,
+                DecimalCount = 1,
+                Callback = function(num)
+                    gameCfg.GunFireRateConfig = (num/100) or 0.11
+                    if gameCfg.GunModifierEnabled == true then
+                        UpdateGunNow(gameCfg)
+                    end
+                    ScheduleAutoSave()
+                end
+            })
+
+            tab:New("Slider")({
+                Title = "Spread (10 = 1 / 1 = 0.1)",
+                Default = (gameCfg.GunSpreadConfig)*10 or 0,
+                Minimum = 0,
+                Maximum = 50,
+                DecimalCount = 1,
+                Callback = function(num)
+                    gameCfg.GunSpreadConfig = (num/10) or 0
+                    if gameCfg.GunModifierEnabled == true then
+                        UpdateGunNow(gameCfg)
+                    end
+                    ScheduleAutoSave()
+                end
+            })
+
+            tab:New("Slider")({
+                Title = "Recoil Lados (10 = 1 / 1 = 0.1)",
+                Default = (gameCfg.GunRecoilXConfig)*10 or 0,
+                Minimum = 0,
+                Maximum = 50,
+                DecimalCount = 1,
+                Callback = function(num)
+                    gameCfg.GunRecoilXConfig = (num/10) or 0
+                    if gameCfg.GunModifierEnabled == true then
+                        UpdateGunNow(gameCfg)
+                    end
+                    ScheduleAutoSave()
+                end
+            })
+
+            tab:New("Slider")({
+                Title = "Recoil Cima/Baixo (10 = 1 / 1 = 0.1)",
+                Default = (gameCfg.GunRecoilYConfig)*10 or 0,
+                Minimum = 0,
+                Maximum = 50,
+                DecimalCount = 1,
+                Callback = function(num)
+                    gameCfg.GunRecoilYConfig = (num/10) or 0
+                    if gameCfg.GunModifierEnabled == true then
+                        UpdateGunNow(gameCfg)
+                    end
+                    ScheduleAutoSave()
+                end
+            })
         end,
         OnRender = function(gameCfg)
+            if gameCfg.AntiAFKEnabled == true then
+                AntiAfkFunction()
+            end
+
             if gameCfg.PVPIndicatorEnabled == true then
                 UpdateAllPVPIndicators()
             else
@@ -245,7 +559,9 @@ local function ResolveGameTabTitle(gameId, gameModule)
     return "Jogo " .. tostring(gameId)
 end
 
--- ================= SAVE / LOAD AUTOMÁTICO (JSON) =================
+-- =========================================================================
+-- [04] SAVE / LOAD AUTOMÁTICO (JSON)
+-- =========================================================================
 
 local function CanUseConfigFiles()
     return type(isfile) == "function"
@@ -508,7 +824,10 @@ if ActiveGameModule then
     end
 end
 
--- Retorna true quando o jogador pertence a um time selecionado.
+-- =========================================================================
+-- [05] TEAM WHITELIST
+-- =========================================================================
+
 local function IsPlayerTeamWhitelisted(player)
     local playerTeam = player.Team
     return playerTeam ~= nil and Settings.TeamWhitelist[playerTeam] == true
@@ -585,7 +904,9 @@ local function UpdateTeamWhitelist(selectedDisplayNames)
     ScheduleAutoSave()
 end
 
--- ================= HITBOX (COMPATÍVEL COM TEAM WHITELIST) =================
+-- =========================================================================
+-- [06] HITBOX EXPANDER
+-- =========================================================================
 
 local function GetEffectiveHitboxSize(partName)
     local size = math.clamp(Settings.HitboxSize, 1, 15)
@@ -751,14 +1072,16 @@ end
 
 table.insert(ScriptConnections, Players.PlayerRemoving:Connect(RestorePlayerHitbox))
 
--- ================= VISÃO / ESP / PVP / FOV / AIM =================
+-- =========================================================================
+-- [07] ESP & PVP INDICATOR
+-- =========================================================================
 
 local function IsPositionVisible(targetPosition, targetCharacter)
     local origin = Camera.CFrame.Position
     local direction = targetPosition - origin
 
     local raycastParams = RaycastParams.new()
-    raycastParams.FilterType = Enum.RaycastFilterType.Blacklist
+    raycastParams.FilterType = Enum.RaycastFilterType.Exclude
     raycastParams.FilterDescendantsInstances = { LocalPlayer.Character }
 
     local raycastResult = Workspace:Raycast(origin, direction, raycastParams)
@@ -1013,6 +1336,10 @@ table.insert(ScriptConnections, Players.PlayerRemoving:Connect(function(player)
     RemovePlayerPVPIndicator(player)
 end))
 
+-- =========================================================================
+-- [08] FOV CIRCLE & AIMASSIST
+-- =========================================================================
+
 local function UpdateFOVCircle()
     local viewportSize = Camera.ViewportSize
     local screenCenter = Vector2.new(viewportSize.X / 2, viewportSize.Y / 2)
@@ -1181,16 +1508,19 @@ local function UpdateAimAssist()
     end
 end
 
--- ================= UI MODAL =================
+-- =========================================================================
+-- [09] INTERFACE (MODAL UI)
+-- =========================================================================
 
 Window = Modal:CreateWindow({
-    Title = "Universal Tools",
+    Title = "Universal Tools " .. UniversalToolsVersion,
     SubTitle = "",
     Size = UDim2.fromOffset(450, 600),
     MinimumSize = Vector2.new(250, 200),
     Transparency = 0,
 })
 
+-- ---------- [09.1] Aba: Main ----------
 local MainTab = Window:AddTab("Main")
 
 MainTab:New("Title")({ Title = "AimAssist Settings" })
@@ -1306,6 +1636,7 @@ MainTab:New("MultiDropdown")({
     end,
 })
 
+-- ---------- [09.2] Aba: Visuals ----------
 local VisualsTab = Window:AddTab("Visuals")
 
 VisualsTab:New("Title")({ Title = "ESP" })
@@ -1337,6 +1668,7 @@ VisualsTab:New("Toggle")({
     end,
 })
 
+-- ---------- [09.3] Aba: Hitbox ----------
 local HitboxTab = Window:AddTab("Hitbox")
 
 HitboxTab:New("Title")({ Title = "Hitbox Expander" })
@@ -1454,7 +1786,7 @@ HitboxTab:New("Slider")({
     end,
 })
 
--- Aba exclusiva do jogo detectado (nome via TabName ou MarketplaceService)
+-- ---------- [09.4] Aba: Jogo Atual (Dinâmica) ----------
 if ActiveGameModule and ActiveGameCfg then
     local gameTabTitle = ResolveGameTabTitle(ActiveGameId, ActiveGameModule)
     local GameTab = Window:AddTab(gameTabTitle)
@@ -1463,6 +1795,7 @@ if ActiveGameModule and ActiveGameCfg then
     end
 end
 
+-- ---------- [09.5] Aba: Outros ----------
 local OutrosTab = Window:AddTab("Outros")
 
 OutrosTab:New("Title")({ Title = "Controle da Interface" })
@@ -1551,6 +1884,10 @@ OutrosTab:New("Button")({
 Window:SetTab("Main")
 Window:SetTheme("Dark")
 
+-- =========================================================================
+-- [10] LOOPS E EVENTOS (RenderStepped / InputBegan)
+-- =========================================================================
+
 table.insert(ScriptConnections, RunService.RenderStepped:Connect(function()
     if IsUnloaded then
         return
@@ -1594,6 +1931,10 @@ table.insert(ScriptConnections, UserInputService.InputBegan:Connect(function(inp
         end
     end
 end))
+
+-- =========================================================================
+-- [11] UNLOAD E BOTÕES DA TOPBAR (- = Pílula | X = Unload)
+-- =========================================================================
 
 UnloadScript = function()
     if IsUnloaded then
@@ -1725,7 +2066,7 @@ end
 HookModalTopbarButtons()
 
 SafeNotify({
-    Title = "Universal Tools",
+    Title = "Universal Tools " .. UniversalToolsVersion,
     Description = HasSavedConfig and "Config carregada automaticamente." or "X faz unload | - recolhe na pílula",
     Duration = 4,
     Type = "Info",
