@@ -347,7 +347,7 @@ GameModules = {
         },
         OnInit = function(gameCfg)
             local selfModule = GameModules[73283852203739]
-            for ConfigName, DefaultValue in ipairs(selfModule.Defaults) do
+            for ConfigName, DefaultValue in pairs(selfModule.Defaults) do
                 if gameCfg[ConfigName] == nil then
                     gameCfg[ConfigName] = DefaultValue
                 end
@@ -440,7 +440,7 @@ GameModules = {
 
             tab:New("Slider")({
                 Title = "(VISUAL) Fire Rate (100 = 1s / 1 = 0.01)",
-                Default = (gameCfg.GunFireRateConfig)*100 or 11,
+                Default = (gameCfg.GunFireRateConfig or 0.11)*100,
                 Minimum = 0,
                 Maximum = 100,
                 DecimalCount = 1,
@@ -455,7 +455,7 @@ GameModules = {
 
             tab:New("Slider")({
                 Title = "Spread (10 = 1 / 1 = 0.1)",
-                Default = (gameCfg.GunSpreadConfig)*10 or 0,
+                Default = (gameCfg.GunSpreadConfig or 0)*10,
                 Minimum = 0,
                 Maximum = 50,
                 DecimalCount = 1,
@@ -470,7 +470,7 @@ GameModules = {
 
             tab:New("Slider")({
                 Title = "Recoil Lados (10 = 1 / 1 = 0.1)",
-                Default = (gameCfg.GunRecoilXConfig)*10 or 0,
+                Default = (gameCfg.GunRecoilXConfig or 0)*10,
                 Minimum = 0,
                 Maximum = 50,
                 DecimalCount = 1,
@@ -485,7 +485,7 @@ GameModules = {
 
             tab:New("Slider")({
                 Title = "Recoil Cima/Baixo (10 = 1 / 1 = 0.1)",
-                Default = (gameCfg.GunRecoilYConfig)*10 or 0,
+                Default = (gameCfg.GunRecoilYConfig or 0)*10,
                 Minimum = 0,
                 Maximum = 50,
                 DecimalCount = 1,
