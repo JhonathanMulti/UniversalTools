@@ -410,7 +410,7 @@ GameModules = {
             })
 
             tab:New("Slider")({
-                Title = "Munição",
+                Title = "(VISUAL) Munição",
                 Default = gameCfg.GunAmmoConfig or 30,
                 Minimum = 0,
                 Maximum = 2000,
@@ -425,7 +425,7 @@ GameModules = {
             })
 
             tab:New("Dropdown")({
-                Title = "Modo de tiro",
+                Title = "(VISUAL) Modo de tiro",
                 Description = "Muda a forma que a arma atira",
                 Default = gameCfg.GunFireModeConfig or "Auto",
                 Options = {"Auto", "Semi", "Shotgun"},
@@ -439,7 +439,7 @@ GameModules = {
             })
 
             tab:New("Slider")({
-                Title = "Fire Rate (100 = 1s / 1 = 0.01)",
+                Title = "(VISUAL) Fire Rate (100 = 1s / 1 = 0.01)",
                 Default = (gameCfg.GunFireRateConfig)*100 or 11,
                 Minimum = 0,
                 Maximum = 100,
