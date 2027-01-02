@@ -122,6 +122,11 @@ end
 -- [03] MÓDULOS POR JOGO (GameModules)
 -- =========================================================================
 
+local function WorldToScreen(position)
+    local screenPosition, isOnScreen = Camera:WorldToViewportPoint(position)
+    return Vector2.new(screenPosition.X, screenPosition.Y), isOnScreen
+end
+
 local function GetCurrentGameKey()
     local placeId = 0
     local gameId = 0
@@ -329,6 +334,678 @@ local function UpdateGunNow(gameCfg)
 end
 
 -- >>> ADICIONE NOVOS JOGOS DENTRO DESTA TABELA <<<
+
+-- ================= SINUCA HINT (SOLVER LOCAL + CLIQUE) =================
+local SINUCA_DISTANCIA_MAXIMA = 18
+local SINUCA_INTERVALO_CHECK = 0 -- 0 = acompanha a câmera suavemente todo frame
+
+local SinucaMesaAtual: Model? = nil
+local SinucaBolaAlvo = "Ball5"
+local SinucaLastCheck = 0
+local SinucaClickConn: RBXScriptConnection? = nil
+
+local SinucaHintSolver = {}
+local SinucaDrawings = {
+    CueLine = nil,      -- Bola Branca -> Bola Fantasma
+    TargetLine = nil,   -- Bola Alvo -> Caçapa (ou Bola Alvo -> Tabela)
+    BankLine = nil,     -- Tabela -> Caçapa (usado só em jogada de tabela)
+    GhostCircle = nil,  -- Onde a bola branca precisa bater
+    TargetCircle = nil, -- Destaque na bola alvo
+    StatusText = nil,   -- Texto: "Direta", "Tabela" ou "Impossível"
+}
+
+local VirtualInputManager = game:GetService("VirtualInputManager")
+
+local LastAimScreenPos: Vector2? = nil
+
+local function AlignMouseToGhostBall(gameCfg)
+    if not gameCfg.SinucaAutoAlignEnabled then
+        return
+    end
+    if not LastAimScreenPos then
+        return
+    end
+    if not UserInputService:IsKeyDown(Enum.KeyCode.LeftAlt) then
+        return
+    end
+
+    local mousePos = UserInputService:GetMouseLocation()
+    local smooth = math.clamp(tonumber(gameCfg.SinucaAlignSmooth) or 0.45, 0.05, 1)
+    local nextPos = mousePos:Lerp(LastAimScreenPos, smooth)
+
+    -- Método 1: VirtualInputManager (coordenadas exatas da viewport do Roblox)
+    local ok = pcall(function()
+        VirtualInputManager:SendMouseMoveEvent(nextPos.X, nextPos.Y, game)
+    end)
+
+    -- Método 2 (fallback): mousemoveabs se o executor bloquear VIM
+    if not ok and type(mousemoveabs) == "function" then
+        pcall(mousemoveabs, math.floor(nextPos.X + 0.5), math.floor(nextPos.Y + 0.5))
+    end
+end
+
+local function EnsureSinucaDrawings()
+    if not SinucaDrawings.CueLine then
+        local line = Drawing.new("Line")
+        line.Thickness = 2
+        line.Color = Color3.fromRGB(255, 255, 255)
+        line.Transparency = 0.9
+        SinucaDrawings.CueLine = line
+    end
+
+    if not SinucaDrawings.TargetLine then
+        local line = Drawing.new("Line")
+        line.Thickness = 2
+        line.Color = Color3.fromRGB(0, 255, 120)
+        line.Transparency = 0.9
+        SinucaDrawings.TargetLine = line
+    end
+
+    if not SinucaDrawings.BankLine then
+        local line = Drawing.new("Line")
+        line.Thickness = 2
+        line.Color = Color3.fromRGB(255, 165, 0)
+        line.Transparency = 0.9
+        SinucaDrawings.BankLine = line
+    end
+
+    if not SinucaDrawings.GhostCircle then
+        local circle = Drawing.new("Circle")
+        circle.NumSides = 24
+        circle.Thickness = 2
+        circle.Filled = false
+        circle.Color = Color3.fromRGB(255, 200, 0)
+        circle.Transparency = 0.9
+        SinucaDrawings.GhostCircle = circle
+    end
+
+    if not SinucaDrawings.TargetCircle then
+        local circle = Drawing.new("Circle")
+        circle.NumSides = 24
+        circle.Thickness = 2.5
+        circle.Filled = false
+        circle.Color = Color3.fromRGB(0, 220, 255)
+        circle.Transparency = 1
+        SinucaDrawings.TargetCircle = circle
+    end
+
+    if not SinucaDrawings.StatusText then
+        local text = Drawing.new("Text")
+        text.Size = 15
+        text.Center = true
+        text.Outline = true
+        text.Font = 2
+        text.Transparency = 1
+        SinucaDrawings.StatusText = text
+    end
+end
+
+local function HideShotLinesOnly()
+    if SinucaDrawings.CueLine then SinucaDrawings.CueLine.Visible = false end
+    if SinucaDrawings.TargetLine then SinucaDrawings.TargetLine.Visible = false end
+    if SinucaDrawings.BankLine then SinucaDrawings.BankLine.Visible = false end
+    if SinucaDrawings.GhostCircle then SinucaDrawings.GhostCircle.Visible = false end
+end
+
+function SinucaHintSolver.ClearVisuals()
+    for key, drawing in pairs(SinucaDrawings) do
+        if drawing then
+            pcall(function()
+                drawing:Remove()
+            end)
+            SinucaDrawings[key] = nil
+        end
+    end
+end
+
+local function DistPointToSegmentXZ(p: Vector3, a: Vector3, b: Vector3): number
+    local ax, az = a.X, a.Z
+    local bx, bz = b.X, b.Z
+    local px, pz = p.X, p.Z
+
+    local abx, abz = bx - ax, bz - az
+    local abLenSq = abx * abx + abz * abz
+    if abLenSq < 1e-6 then
+        return math.sqrt((px - ax) ^ 2 + (pz - az) ^ 2)
+    end
+
+    local t = math.clamp(((px - ax) * abx + (pz - az) * abz) / abLenSq, 0, 1)
+    local cx, cz = ax + abx * t, az + abz * t
+    return math.sqrt((px - cx) ^ 2 + (pz - cz) ^ 2)
+end
+
+local function IsPathBlocked(
+    startPos: Vector3,
+    endPos: Vector3,
+    ballsList: { BasePart },
+    ignoreA: BasePart,
+    ignoreB: BasePart?,
+    minClearance: number
+): boolean
+    for _, ball in ipairs(ballsList) do
+        if ball ~= ignoreA and ball ~= ignoreB then
+            if DistPointToSegmentXZ(ball.Position, startPos, endPos) < minClearance then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function GetPlayableHalfBounds(mesa: Model, felt: BasePart, ballRadius: number): (number, number)
+    local feltCF = felt.CFrame
+    local innerHalfX = felt.Size.X * 0.5
+    local innerHalfZ = felt.Size.Z * 0.5
+
+    local corners = {
+        Vector3.new(1, 0, 1), Vector3.new(1, 0, -1),
+        Vector3.new(-1, 0, 1), Vector3.new(-1, 0, -1),
+    }
+
+    for _, desc in ipairs(mesa:GetDescendants()) do
+        if desc:IsA("BasePart") and desc.Name == "Cushion" then
+            local half = desc.Size * 0.5
+            local minX, maxX = math.huge, -math.huge
+            local minZ, maxZ = math.huge, -math.huge
+
+            for _, c in ipairs(corners) do
+                local worldCorner = desc.CFrame:PointToWorldSpace(Vector3.new(c.X * half.X, 0, c.Z * half.Z))
+                local localCorner = feltCF:PointToObjectSpace(worldCorner)
+                minX = math.min(minX, localCorner.X)
+                maxX = math.max(maxX, localCorner.X)
+                minZ = math.min(minZ, localCorner.Z)
+                maxZ = math.max(maxZ, localCorner.Z)
+            end
+
+            local sizeX = maxX - minX
+            local sizeZ = maxZ - minZ
+
+            -- Tabela fina no eixo X = parede esquerda/direita | fina no eixo Z = parede cima/baixo
+            if sizeX < sizeZ then
+                local innerFace = math.min(math.abs(minX), math.abs(maxX))
+                if innerFace > 0.5 then
+                    innerHalfX = math.min(innerHalfX, innerFace)
+                end
+            else
+                local innerFace = math.min(math.abs(minZ), math.abs(maxZ))
+                if innerFace > 0.5 then
+                    innerHalfZ = math.min(innerHalfZ, innerFace)
+                end
+            end
+        end
+    end
+
+    return innerHalfX - ballRadius, innerHalfZ - ballRadius
+end
+
+
+local function FindBestBankShot(
+    mesa: Model,
+    felt: BasePart,
+    cueBall: BasePart,
+    targetBall: BasePart,
+    ballsList: { BasePart },
+    pockets: { BasePart },
+    ballRadius: number
+)
+    local rCue = math.max(cueBall.Size.X, cueBall.Size.Z) * 0.5
+    local rTarget = math.max(targetBall.Size.X, targetBall.Size.Z) * 0.5
+    local diameter = rCue + rTarget
+
+    local cuePos = cueBall.Position
+    local targetPos = targetBall.Position
+    local tableY = targetPos.Y
+
+    local feltCF = felt.CFrame
+    local feltCenter = felt.Position
+    local halfX, halfZ = GetPlayableHalfBounds(mesa, felt, ballRadius)
+    if halfX <= 0 or halfZ <= 0 then
+        return nil
+    end
+
+    local tableLength = math.max(felt.Size.X, felt.Size.Z)
+    local targetLocal = feltCF:PointToObjectSpace(targetPos)
+
+    -- 4 paredes no espaço local do Felt
+    local walls = {
+        { axis = "X", coord = halfX },
+        { axis = "X", coord = -halfX },
+        { axis = "Z", coord = halfZ },
+        { axis = "Z", coord = -halfZ },
+    }
+
+    local bestBank = nil
+    local bestScore = -math.huge
+
+    for _, pocket in ipairs(pockets) do
+        -- Recua o alvo da caçapa ligeiramente para dentro do feltro
+        local rawPocketPos = Vector3.new(pocket.Position.X, tableY, pocket.Position.Z)
+        local toCenter = Vector3.new(feltCenter.X - rawPocketPos.X, 0, feltCenter.Z - rawPocketPos.Z)
+        local pocketPos = if toCenter.Magnitude > 0.1
+            then rawPocketPos + toCenter.Unit * 0.25
+            else rawPocketPos
+
+        local pocketLocal = feltCF:PointToObjectSpace(pocketPos)
+
+        for _, wall in ipairs(walls) do
+            -- Espelha a caçapa através da parede atual
+            local mirroredLocal: Vector3
+            if wall.axis == "X" then
+                mirroredLocal = Vector3.new(2 * wall.coord - pocketLocal.X, pocketLocal.Y, pocketLocal.Z)
+            else
+                mirroredLocal = Vector3.new(pocketLocal.X, pocketLocal.Y, 2 * wall.coord - pocketLocal.Z)
+            end
+
+            -- Interseção do segmento (targetLocal -> mirroredLocal) com a parede
+            local t: number
+            if wall.axis == "X" then
+                local denom = mirroredLocal.X - targetLocal.X
+                if math.abs(denom) < 1e-4 then continue end
+                t = (wall.coord - targetLocal.X) / denom
+            else
+                local denom = mirroredLocal.Z - targetLocal.Z
+                if math.abs(denom) < 1e-4 then continue end
+                t = (wall.coord - targetLocal.Z) / denom
+            end
+
+            if t <= 0.02 or t >= 0.98 then
+                continue
+            end
+
+            local bounceLocal = targetLocal:Lerp(mirroredLocal, t)
+
+            -- Garante que o ponto de batida está dentro dos limites do feltro
+            if math.abs(bounceLocal.X) > halfX + 0.05 or math.abs(bounceLocal.Z) > halfZ + 0.05 then
+                continue
+            end
+
+            local bounceWorld = feltCF:PointToWorldSpace(bounceLocal)
+            local bouncePos = Vector3.new(bounceWorld.X, tableY, bounceWorld.Z)
+
+            local targetToBounce = Vector3.new(bouncePos.X - targetPos.X, 0, bouncePos.Z - targetPos.Z)
+            local distTargetToBounce = targetToBounce.Magnitude
+            if distTargetToBounce < 0.2 then continue end
+            local dirTargetToBounce = targetToBounce.Unit
+
+            local ghostPos = targetPos - dirTargetToBounce * diameter
+            local cueToGhost = Vector3.new(ghostPos.X - cuePos.X, 0, ghostPos.Z - cuePos.Z)
+            local distCueToGhost = cueToGhost.Magnitude
+            if distCueToGhost < 0.05 then continue end
+            local dirCueToGhost = cueToGhost.Unit
+
+            -- 1. Corte mínimo mais rígido para garantir transferência de força (0.55 ≈ máx 56°)
+            local alignment = dirCueToGhost:Dot(dirTargetToBounce)
+            if alignment < 0.55 then
+                continue
+            end
+
+            -- 2. Limita a distância total da bola alvo (perda de força no feltro + tabela)
+            local distBounceToPocket = Vector3.new(pocketPos.X - bouncePos.X, 0, pocketPos.Z - bouncePos.Z).Magnitude
+            local totalTargetDist = distTargetToBounce + distBounceToPocket
+            local maxReach = tableLength * 1.15 * alignment
+            if totalTargetDist > maxReach then
+                continue
+            end
+
+            -- 3. Verifica obstrução nos 3 trechos
+            local blockedCue = IsPathBlocked(cuePos, ghostPos, ballsList, cueBall, targetBall, diameter * 0.95)
+            local blockedToWall = IsPathBlocked(targetPos, bouncePos, ballsList, targetBall, cueBall, diameter * 0.95)
+            local blockedToPocket = IsPathBlocked(bouncePos, pocketPos, ballsList, targetBall, cueBall, diameter * 0.95)
+            if blockedCue or blockedToWall or blockedToPocket then
+                continue
+            end
+
+            -- 4. Evita "beijo" (bola branca interferindo no retorno da tabela)
+            if DistPointToSegmentXZ(ghostPos, bouncePos, pocketPos) < diameter * 1.15 then
+                continue
+            end
+
+            local score = (alignment * 100) - (distCueToGhost + totalTargetDist * 1.35) * 1.5
+            if score > bestScore then
+                bestScore = score
+                bestBank = {
+                    isBank = true,
+                    cuePos = cuePos,
+                    ghostPos = ghostPos,
+                    targetPos = targetPos,
+                    bouncePos = bouncePos,
+                    pocketPos = pocketPos,
+                }
+            end
+        end
+    end
+
+    return bestBank
+end
+
+function SinucaHintSolver.ShowHint(mesa: Model, targetBallName: string, allowBankShots: boolean?)
+    local ballsFolder = mesa:FindFirstChild("Balls")
+    if not ballsFolder then
+        SinucaHintSolver.ClearVisuals()
+        LastAimScreenPos = nil
+        return
+    end
+
+    local cueBall = ballsFolder:FindFirstChild("Ball0")
+    local targetBall = ballsFolder:FindFirstChild(targetBallName)
+    if not (cueBall and cueBall:IsA("BasePart") and targetBall and targetBall:IsA("BasePart")) then
+        SinucaHintSolver.ClearVisuals()
+        LastAimScreenPos = nil
+        return
+    end
+
+    EnsureSinucaDrawings()
+
+    local targetScreenBase, targetOnBase = WorldToScreen(targetBall.Position)
+    if targetOnBase then
+        SinucaDrawings.TargetCircle.Position = targetScreenBase
+        SinucaDrawings.TargetCircle.Radius = 12
+        SinucaDrawings.TargetCircle.Visible = true
+    else
+        SinucaDrawings.TargetCircle.Visible = false
+        SinucaDrawings.StatusText.Visible = false
+    end
+
+    local ballsList: { BasePart } = {}
+    for _, child in ipairs(ballsFolder:GetChildren()) do
+        if child:IsA("BasePart") then
+            table.insert(ballsList, child)
+        end
+    end
+
+    local pockets: { BasePart } = {}
+    for _, desc in ipairs(mesa:GetDescendants()) do
+        if desc:IsA("BasePart") and desc.Name == "Pocket" then
+            table.insert(pockets, desc)
+        end
+    end
+
+    if #pockets == 0 then
+        HideShotLinesOnly()
+        LastAimScreenPos = nil
+        return
+    end
+
+    local rCue = math.max(cueBall.Size.X, cueBall.Size.Z) * 0.5
+    local rTarget = math.max(targetBall.Size.X, targetBall.Size.Z) * 0.5
+    local contactDist = rCue + rTarget
+
+    local cuePos = cueBall.Position
+    local targetPos = targetBall.Position
+    local tableY = targetPos.Y
+
+    local felt = mesa:FindFirstChild("Felt")
+    local feltCenter = if felt and felt:IsA("BasePart") then felt.Position else targetPos
+
+    -- 1. Tenta jogada direta primeiro
+    local bestShot: any = nil
+    local bestScore = -math.huge
+
+    for _, pocket in ipairs(pockets) do
+        local rawPocketPos = Vector3.new(pocket.Position.X, tableY, pocket.Position.Z)
+        local toCenter = Vector3.new(feltCenter.X - rawPocketPos.X, 0, feltCenter.Z - rawPocketPos.Z)
+        local pocketPos = if toCenter.Magnitude > 0.1
+            then rawPocketPos + toCenter.Unit * 0.25
+            else rawPocketPos
+
+        local targetToPocket = pocketPos - targetPos
+        local distTargetToPocket = Vector3.new(targetToPocket.X, 0, targetToPocket.Z).Magnitude
+        if distTargetToPocket < 0.05 then
+            continue
+        end
+        local dirTargetToPocket = Vector3.new(targetToPocket.X, 0, targetToPocket.Z).Unit
+
+        local ghostPos = targetPos - dirTargetToPocket * contactDist
+
+        local cueToGhost = ghostPos - cuePos
+        local distCueToGhost = Vector3.new(cueToGhost.X, 0, cueToGhost.Z).Magnitude
+        if distCueToGhost < 0.05 then
+            continue
+        end
+        local dirCueToGhost = Vector3.new(cueToGhost.X, 0, cueToGhost.Z).Unit
+
+        local alignment = dirCueToGhost:Dot(dirTargetToPocket)
+        if alignment <= 0.15 then
+            continue
+        end
+
+        local blockedCue = IsPathBlocked(cuePos, ghostPos, ballsList, cueBall, targetBall, contactDist * 0.95)
+        local blockedTarget = IsPathBlocked(targetPos, pocketPos, ballsList, targetBall, cueBall, contactDist * 0.95)
+        if blockedCue or blockedTarget then
+            continue
+        end
+
+        local score = (alignment * 100) - (distCueToGhost + distTargetToPocket) * 1.5
+        if score > bestScore then
+            bestScore = score
+            bestShot = {
+                isBank = false,
+                cuePos = cuePos,
+                ghostPos = ghostPos,
+                targetPos = targetPos,
+                pocketPos = pocketPos,
+            }
+        end
+    end
+
+    -- 2. Se não houver jogada direta e "Tabela" estiver ativa, tenta jogada de 1 tabela
+    if not bestShot and allowBankShots == true and felt and felt:IsA("BasePart") then
+        bestShot = FindBestBankShot(mesa, felt, cueBall, targetBall, ballsList, pockets, rCue)
+    end
+
+    -- 3. Nenhuma jogada possível -> marca como "Impossível" em vermelho
+    if not bestShot then
+        HideShotLinesOnly()
+        LastAimScreenPos = nil
+        if targetOnBase then
+            SinucaDrawings.TargetCircle.Color = Color3.fromRGB(255, 70, 70)
+            SinucaDrawings.StatusText.Text = "Impossível"
+            SinucaDrawings.StatusText.Color = Color3.fromRGB(255, 70, 70)
+            SinucaDrawings.StatusText.Position = targetScreenBase - Vector2.new(0, 26)
+            SinucaDrawings.StatusText.Visible = true
+        end
+        return
+    end
+
+    -- 4. Desenha a jogada encontrada (Direta ou Tabela)
+    local cueScreen, cueOn = WorldToScreen(bestShot.cuePos)
+    local ghostScreen, ghostOn = WorldToScreen(bestShot.ghostPos)
+    local targetScreen, targetOn = WorldToScreen(bestShot.targetPos)
+    local pocketScreen, pocketOn = WorldToScreen(bestShot.pocketPos)
+
+    if not (cueOn and ghostOn and targetOn and pocketOn) then
+        HideShotLinesOnly()
+        LastAimScreenPos = nil
+        return
+    end
+
+    -- Estende o ponto de mira 6 studs na direção da tacada para melhorar a precisão angular
+    local shotDir = Vector3.new(bestShot.ghostPos.X - bestShot.cuePos.X, 0, bestShot.ghostPos.Z - bestShot.cuePos.Z).Unit
+    local extendedAimWorld = bestShot.cuePos + shotDir * 6
+    local extendedAimScreen, aimOnScreen = WorldToScreen(extendedAimWorld)
+    LastAimScreenPos = if aimOnScreen then extendedAimScreen else ghostScreen
+
+    SinucaDrawings.CueLine.From = cueScreen
+    SinucaDrawings.CueLine.To = ghostScreen
+    SinucaDrawings.CueLine.Visible = true
+
+    SinucaDrawings.GhostCircle.Position = ghostScreen
+    SinucaDrawings.GhostCircle.Radius = 7
+    SinucaDrawings.GhostCircle.Visible = true
+
+    if bestShot.isBank then
+        local bounceScreen, bounceOn = WorldToScreen(bestShot.bouncePos)
+        if not bounceOn then
+            HideShotLinesOnly()
+            LastAimScreenPos = nil
+            return
+        end
+
+        SinucaDrawings.TargetLine.From = targetScreen
+        SinucaDrawings.TargetLine.To = bounceScreen
+        SinucaDrawings.TargetLine.Color = Color3.fromRGB(255, 165, 0)
+        SinucaDrawings.TargetLine.Visible = true
+
+        SinucaDrawings.BankLine.From = bounceScreen
+        SinucaDrawings.BankLine.To = pocketScreen
+        SinucaDrawings.BankLine.Color = Color3.fromRGB(0, 255, 120)
+        SinucaDrawings.BankLine.Visible = true
+
+        SinucaDrawings.TargetCircle.Color = Color3.fromRGB(255, 165, 0)
+        SinucaDrawings.StatusText.Text = "Tabela"
+        SinucaDrawings.StatusText.Color = Color3.fromRGB(255, 165, 0)
+        SinucaDrawings.StatusText.Position = targetScreenBase - Vector2.new(0, 26)
+        SinucaDrawings.StatusText.Visible = targetOnBase
+    else
+        SinucaDrawings.TargetLine.From = targetScreen
+        SinucaDrawings.TargetLine.To = pocketScreen
+        SinucaDrawings.TargetLine.Color = Color3.fromRGB(0, 255, 120)
+        SinucaDrawings.TargetLine.Visible = true
+
+        SinucaDrawings.BankLine.Visible = false
+
+        SinucaDrawings.TargetCircle.Color = Color3.fromRGB(0, 220, 255)
+        SinucaDrawings.StatusText.Text = "Direta"
+        SinucaDrawings.StatusText.Color = Color3.fromRGB(0, 255, 120)
+        SinucaDrawings.StatusText.Position = targetScreenBase - Vector2.new(0, 26)
+        SinucaDrawings.StatusText.Visible = targetOnBase
+    end
+end
+
+local function ObterMesaMaisProxima(posicaoJogador: Vector3): Model?
+    local map = Workspace:FindFirstChild("Map")
+    local sistemas = map and map:FindFirstChild("Sistemas")
+    local sinucaFolder = sistemas and sistemas:FindFirstChild("Sinuca")
+    if not sinucaFolder then
+        return nil
+    end
+
+    local maisProxima: Model? = nil
+    local menorDistancia = SINUCA_DISTANCIA_MAXIMA
+
+    for _, obj in ipairs(sinucaFolder:GetChildren()) do
+        if obj:IsA("Model") and obj.Name == "Mesa de Sinuca" then
+            local felt = obj:FindFirstChild("Felt")
+            local refPos = if felt and felt:IsA("BasePart")
+                then felt.Position
+                else obj:GetPivot().Position
+
+            local dist = (posicaoJogador - refPos).Magnitude
+            if dist < menorDistancia then
+                menorDistancia = dist
+                maisProxima = obj
+            end
+        end
+    end
+
+    return maisProxima
+end
+
+local function StopSinucaClickSelector()
+    if SinucaClickConn then
+        SinucaClickConn:Disconnect()
+        SinucaClickConn = nil
+    end
+end
+
+local function StartSinucaClickSelector(gameCfg)
+    StopSinucaClickSelector()
+
+    SinucaClickConn = UserInputService.InputBegan:Connect(function(input)
+        if IsUnloaded or not gameCfg.SinucaHintEnabled then
+            return
+        end
+        if input.UserInputType ~= Enum.UserInputType.MouseButton1 then
+            return
+        end
+        if not SinucaMesaAtual then
+            return
+        end
+
+        local ballsFolder = SinucaMesaAtual:FindFirstChild("Balls")
+        if not ballsFolder then
+            return
+        end
+
+        local mousePos = UserInputService:GetMouseLocation()
+        local bestBallName: string? = nil
+        local bestPixelDist = 35 -- Raio de tolerância em pixels ao redor do cursor
+
+        for _, obj in ipairs(ballsFolder:GetChildren()) do
+            if obj.Name ~= "Ball0" then
+                local pos: Vector3? = nil
+                if obj:IsA("BasePart") then
+                    pos = obj.Position
+                elseif obj:IsA("Model") then
+                    pos = obj:GetPivot().Position
+                end
+
+                if pos then
+                    local screenPos, isOnScreen = WorldToScreen(pos)
+                    if isOnScreen then
+                        local dist = (screenPos - mousePos).Magnitude
+                        if dist < bestPixelDist then
+                            bestPixelDist = dist
+                            bestBallName = obj.Name
+                        end
+                    end
+                end
+            end
+        end
+
+        if bestBallName then
+            SinucaBolaAlvo = bestBallName
+            gameCfg.SinucaTargetBall = bestBallName
+            ScheduleAutoSave()
+
+            SafeNotify({
+                Title = "Sinuca",
+                Description = "Bola alvo: " .. bestBallName,
+                Duration = 2,
+                Type = "Success",
+            })
+
+            SinucaHintSolver.ShowHint(SinucaMesaAtual, SinucaBolaAlvo)
+        end
+    end)
+end
+
+local function UpdateSinucaHint(gameCfg)
+    if not gameCfg.SinucaHintEnabled then
+        if SinucaMesaAtual ~= nil then
+            SinucaMesaAtual = nil
+            SinucaHintSolver.ClearVisuals()
+        end
+        return
+    end
+
+    if SINUCA_INTERVALO_CHECK > 0 then
+        local now = os.clock()
+        if now - SinucaLastCheck < SINUCA_INTERVALO_CHECK then
+            return
+        end
+        SinucaLastCheck = now
+    end
+
+    local character = LocalPlayer.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    if not root or not root:IsA("BasePart") then
+        SinucaMesaAtual = nil
+        SinucaHintSolver.ClearVisuals()
+        return
+    end
+
+    local mesa = ObterMesaMaisProxima(root.Position)
+    SinucaMesaAtual = mesa
+
+    if mesa then
+        SinucaHintSolver.ShowHint(mesa, SinucaBolaAlvo, gameCfg.SinucaBankShotsEnabled == true)
+    else
+        SinucaHintSolver.ClearVisuals()
+    end
+end
+
+-- ================= GAMEMODULES =================
 local GameModules
 GameModules = {
     [73283852203739] = {
@@ -343,7 +1020,12 @@ GameModules = {
             GunFireRateConfig = 0.11,
             GunSpreadConfig = 0,
             GunRecoilXConfig = 0,
-            GunRecoilYConfig = 0
+            GunRecoilYConfig = 0,
+            SinucaHintEnabled = false,
+            SinucaTargetBall = "Ball5",
+            SinucaBankShotsEnabled = false,
+            SinucaAutoAlignEnabled = false,
+            SinucaAlignSmooth = 0.35,
         },
         OnInit = function(gameCfg)
             local selfModule = GameModules[73283852203739]
@@ -352,9 +1034,16 @@ GameModules = {
                     gameCfg[ConfigName] = DefaultValue
                 end
             end
+
+            SinucaBolaAlvo = tostring(gameCfg.SinucaTargetBall or "Ball5")
+
             if gameCfg.GunModifierEnabled == true then
                 StartBackpackListener(gameCfg)
                 UpdateGunNow(gameCfg)
+            end
+
+            if gameCfg.SinucaHintEnabled == true then
+                StartSinucaClickSelector(gameCfg)
             end
         end,
         BuildUI = function(tab, gameCfg)
@@ -380,6 +1069,8 @@ GameModules = {
                     ScheduleAutoSave()
                 end,
             })
+
+            tab:New("Title")({ Title = "Modificar Armas" })
 
             tab:New("Dropdown")({
                 Title = "Arma Selecionada",
@@ -440,7 +1131,7 @@ GameModules = {
 
             tab:New("Slider")({
                 Title = "(VISUAL) Fire Rate (100 = 1s / 1 = 0.01)",
-                Default = (gameCfg.GunFireRateConfig or 0.11)*100,
+                Default = (gameCfg.GunFireRateConfig)*100 or 11,
                 Minimum = 0,
                 Maximum = 100,
                 DecimalCount = 1,
@@ -455,7 +1146,7 @@ GameModules = {
 
             tab:New("Slider")({
                 Title = "Spread (10 = 1 / 1 = 0.1)",
-                Default = (gameCfg.GunSpreadConfig or 0)*10,
+                Default = (gameCfg.GunSpreadConfig)*10 or 0,
                 Minimum = 0,
                 Maximum = 50,
                 DecimalCount = 1,
@@ -470,7 +1161,7 @@ GameModules = {
 
             tab:New("Slider")({
                 Title = "Recoil Lados (10 = 1 / 1 = 0.1)",
-                Default = (gameCfg.GunRecoilXConfig or 0)*10,
+                Default = (gameCfg.GunRecoilXConfig)*10 or 0,
                 Minimum = 0,
                 Maximum = 50,
                 DecimalCount = 1,
@@ -485,7 +1176,7 @@ GameModules = {
 
             tab:New("Slider")({
                 Title = "Recoil Cima/Baixo (10 = 1 / 1 = 0.1)",
-                Default = (gameCfg.GunRecoilYConfig or 0)*10,
+                Default = (gameCfg.GunRecoilYConfig)*10 or 0,
                 Minimum = 0,
                 Maximum = 50,
                 DecimalCount = 1,
@@ -496,6 +1187,58 @@ GameModules = {
                     end
                     ScheduleAutoSave()
                 end
+            })
+
+            tab:New("Title")({ Title = "Sinuca" })
+
+            tab:New("Toggle")({
+                Title = "Sinuca Hint",
+                Description = "Mostra a jogada na mesa próxima (clique em uma bola para selecionar)",
+                DefaultValue = gameCfg.SinucaHintEnabled == true,
+                Callback = function(enabled)
+                    gameCfg.SinucaHintEnabled = enabled == true
+                    if gameCfg.SinucaHintEnabled then
+                        StartSinucaClickSelector(gameCfg)
+                    else
+                        StopSinucaClickSelector()
+                        SinucaMesaAtual = nil
+                        SinucaHintSolver.ClearVisuals()
+                    end
+                    ScheduleAutoSave()
+                end,
+            })
+
+            tab:New("Toggle")({
+                Title = "Calcular Tabela (1 tabela)",
+                Description = "Busca jogada na tabela quando não houver jogada direta",
+                DefaultValue = gameCfg.SinucaBankShotsEnabled == true,
+                Callback = function(enabled)
+                    gameCfg.SinucaBankShotsEnabled = enabled == true
+                    ScheduleAutoSave()
+                end,
+            })
+
+            tab:New("Toggle")({
+                Title = "Auto Alinhar Mouse (Segure Alt)",
+                Description = "Move o cursor até a bola fantasma enquanto segura LeftAlt",
+                DefaultValue = gameCfg.SinucaAutoAlignEnabled == true,
+                Callback = function(enabled)
+                    gameCfg.SinucaAutoAlignEnabled = enabled == true
+                    ScheduleAutoSave()
+                end,
+            })
+
+            tab:New("Slider")({
+                Title = "Suavidade do Alinhamento",
+                Description = "0.1 = bem suave | 1.0 = instantâneo",
+                Default = gameCfg.SinucaAlignSmooth,
+                Minimum = 0.1,
+                Maximum = 1,
+                DecimalCount = 2,
+                Callback = function(value)
+                    gameCfg.SinucaAlignSmooth = value
+                    ScheduleAutoSave()
+                end,
             })
         end,
         OnRender = function(gameCfg)
@@ -508,6 +1251,9 @@ GameModules = {
             else
                 ClearAllPVPIndicators()
             end
+
+            UpdateSinucaHint(gameCfg)
+            AlignMouseToGhostBall(gameCfg)
         end,
         OnTeamWhitelistChanged = function(gameCfg)
             if gameCfg.PVPIndicatorEnabled == true then
@@ -517,10 +1263,22 @@ GameModules = {
             end
         end,
         OnReset = function(gameCfg)
+            gameCfg.SinucaAutoAlignEnabled = false
+            LastAimScreenPos = nil
+            gameCfg.AntiAFKEnabled = false
             gameCfg.PVPIndicatorEnabled = false
+            gameCfg.SinucaHintEnabled = false
+            gameCfg.SinucaTargetBall = "Ball5"
+            SinucaBolaAlvo = "Ball5"
+            SinucaMesaAtual = nil
+            StopSinucaClickSelector()
+            SinucaHintSolver.ClearVisuals()
             ClearAllPVPIndicators()
         end,
         OnUnload = function()
+            SinucaMesaAtual = nil
+            StopSinucaClickSelector()
+            SinucaHintSolver.ClearVisuals()
             ClearAllPVPIndicators()
         end,
     },
@@ -1090,11 +1848,6 @@ local function IsPositionVisible(targetPosition, targetCharacter)
     end
 
     return raycastResult.Instance:IsDescendantOf(targetCharacter)
-end
-
-local function WorldToScreen(position)
-    local screenPosition, isOnScreen = Camera:WorldToViewportPoint(position)
-    return Vector2.new(screenPosition.X, screenPosition.Y), isOnScreen
 end
 
 local function RemovePlayerESP(player)
